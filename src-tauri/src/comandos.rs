@@ -127,7 +127,10 @@ fn gpus_en(raiz: &std::path::Path) -> Vec<Gpu> {
             nombre: if t.driver.is_empty() {
                 nombre
             } else {
-                t.driver
+                // El controlador y la tarjeta: dos GPU del mismo controlador
+                // —dos «amdgpu»— quedan con nombres distintos, que si no la vista
+                // titularía las dos igual y no se sabría cuál es cuál.
+                format!("{} ({nombre})", t.driver)
             },
             vram_usada: t.vram_usada,
             vram_total: t.vram_total,
@@ -1160,7 +1163,7 @@ mod tests_gpus {
         amd(&r, "card0");
         let gpus = gpus_en(&r);
         assert_eq!(gpus.len(), 1);
-        assert_eq!(gpus[0].nombre, "amdgpu");
+        assert_eq!(gpus[0].nombre, "amdgpu (card0)");
         assert_eq!(gpus[0].vram_total, 2_147_483_648);
         assert_eq!(gpus[0].vram_usada, 1_862_414_336);
         assert_eq!(gpus[0].uso, Some(13.0));
@@ -1182,12 +1185,12 @@ mod tests_gpus {
     #[test]
     fn las_tarjetas_salen_ordenadas_por_nombre() {
         let r = raiz("orden");
-        // card0 sin driver se llama «card0»; card1 es «amdgpu». Por nombre,
-        // «amdgpu» va antes, aunque sea la segunda tarjeta.
+        // card0 sin driver se llama «card0»; card1 es «amdgpu (card1)». Por
+        // nombre, «amdgpu (card1)» va antes, aunque sea la segunda tarjeta.
         tarjeta(&r, "card0", Some("1000"), Some("10"), None, Some("PCI=1\n"));
         amd(&r, "card1");
         let nombres: Vec<String> = gpus_en(&r).into_iter().map(|g| g.nombre).collect();
-        assert_eq!(nombres, vec!["amdgpu", "card0"]);
+        assert_eq!(nombres, vec!["amdgpu (card1)", "card0"]);
 
         // El orden de `read_dir` lo decide el sistema de archivos: con varias
         // tarjetas de nombres desordenados, sólo el orden explícito lo fija.
@@ -1208,7 +1211,14 @@ mod tests_gpus {
         let nombres: Vec<String> = gpus_en(&r2).into_iter().map(|g| g.nombre).collect();
         assert_eq!(
             nombres,
-            vec!["alfa", "beta", "delta", "mu", "omega", "zeta"]
+            vec![
+                "alfa (card1)",
+                "beta (card3)",
+                "delta (card5)",
+                "mu (card2)",
+                "omega (card4)",
+                "zeta (card0)"
+            ]
         );
         let _ = std::fs::remove_dir_all(&r2);
         let _ = std::fs::remove_dir_all(&r);
@@ -1229,7 +1239,7 @@ mod tests_gpus {
         amd(&r, "card1");
         let gpus = gpus_en(&r);
         assert_eq!(gpus.len(), 1);
-        assert_eq!(gpus[0].nombre, "amdgpu");
+        assert_eq!(gpus[0].nombre, "amdgpu (card1)");
         let _ = std::fs::remove_dir_all(&r);
     }
 

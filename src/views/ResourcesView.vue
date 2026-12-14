@@ -73,12 +73,20 @@ const uploadSeries = ref<(number | null)[]>([]);
  * informa el backend (estable, por nombre). Son arreglos de series y no una
  * sola porque puede haber más de una GPU, y cada gráfico dibuja la suya.
  *
- * Cuando cambia cuántas tarjetas hay —se enchufa una externa, se apaga la
- * discreta— las series se rehacen desde cero: conservar las viejas pegaría la
- * historia de una tarjeta a la de otra.
+ * Cuando cambia cuáles son las tarjetas —se enchufa una externa, se apaga la
+ * discreta, o una se reemplaza por otra sin cambiar el total— las series se
+ * rehacen desde cero: conservar las viejas pegaría la historia de una tarjeta a
+ * la de otra.
  */
 const gpuVramSeries = ref<(number | null)[][]>([]);
 const gpuBusySeries = ref<(number | null)[][]>([]);
+
+/**
+ * La identidad de las tarjetas: sus nombres en orden. Cambia cuando cambia
+ * cuántas hay o cuáles son, y es lo que dispara rehacer las series. El largo
+ * solo no alcanza: una tarjeta que se va y otra que llega lo dejan igual.
+ */
+const gpuIdentidad = ref('');
 
 /**
  * Los procesos que compiten por la VRAM, al estilo «Flow». Es otra consulta
@@ -96,9 +104,11 @@ const gpuProcMax = computed(() => Math.max(1, ...gpuProcs.value.map((p) => p.vra
 
 /** Anota la muestra de cada GPU. `null` marca el hueco de un error. */
 function registrarGpus(gpus: Gpu[]) {
-	if (gpuVramSeries.value.length !== gpus.length) {
+	const identidad = gpus.map((g) => g.nombre).join('|');
+	if (gpuIdentidad.value !== identidad) {
 		gpuVramSeries.value = gpus.map(() => []);
 		gpuBusySeries.value = gpus.map(() => []);
+		gpuIdentidad.value = identidad;
 	}
 	gpuVramSeries.value = gpuVramSeries.value.map((s, i) => agregar(s, gpuVram(gpus[i] as Gpu)));
 	gpuBusySeries.value = gpuBusySeries.value.map((s, i) => agregar(s, (gpus[i] as Gpu).uso));

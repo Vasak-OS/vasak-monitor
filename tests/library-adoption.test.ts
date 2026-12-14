@@ -97,6 +97,11 @@ describe('las barras de carga', () => {
 		// que cambia de ancho: para quien no lo ve, nada.
 		const wrapper = await mountResources();
 
+		// Un sondeo con datos no entra en el camino de error: sin esto, un fixture
+		// sin `gpus` hacía fallar el render y la prueba seguía pasando por las
+		// barras, midiendo el camino de error sin querer.
+		expect(wrapper.findComponent(AlertMessage).exists()).toBe(false);
+
 		const bars = wrapper.findAllComponents(ProgressBar);
 		expect(bars.length).toBeGreaterThan(2);
 
