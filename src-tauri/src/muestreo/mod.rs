@@ -7,6 +7,7 @@
 
 pub mod cpu;
 pub mod discos;
+pub mod gpu;
 pub mod memoria;
 pub mod procesos;
 pub mod red;

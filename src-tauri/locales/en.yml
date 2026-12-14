@@ -38,6 +38,10 @@ recursos:
   swap: Swap
   red: Network
   discos: Disks
+  gpu: Graphics
+  vram: Video memory
+  gpuTarjeta: "Graphics: {0}"
+  gpuSinUso: "This card does not report how busy it is, only its memory."
   nucleos: "{0} cores"
   deTotal: "{0} of {1}"
   cacheExplicada: "{0} is disk cache: the system gives it back on its own when something needs it, so it is not consumption."

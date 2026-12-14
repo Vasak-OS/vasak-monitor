@@ -16,6 +16,12 @@ interface Disk {
 	total: number;
 	usado: number;
 }
+interface Gpu {
+	nombre: string;
+	vram_usada: number;
+	vram_total: number;
+	uso: number | null;
+}
 interface Resources {
 	cpu: number | null;
 	nucleos: number;
@@ -26,6 +32,7 @@ interface Resources {
 	bajada: number | null;
 	subida: number | null;
 	discos: Disk[];
+	gpus: Gpu[];
 }
 
 const props = defineProps<{ interval: number; active: boolean }>();
@@ -38,6 +45,7 @@ const error = ref('');
 // de ese orden para que un `const` esté inicializado es esperar un ReferenceError.
 const ramUsage = (d: Resources) => (d.ram_total === 0 ? 0 : (d.ram_usada / d.ram_total) * 100);
 const diskUsage = (d: Disk) => (d.total === 0 ? 0 : (d.usado / d.total) * 100);
+const gpuVram = (g: Gpu) => (g.vram_total === 0 ? 0 : (g.vram_usada / g.vram_total) * 100);
 
 /**
  * La historia de cada medida, para los gráficos.
@@ -54,6 +62,28 @@ const swapSeries = ref<(number | null)[]>([]);
 const downloadSeries = ref<(number | null)[]>([]);
 const uploadSeries = ref<(number | null)[]>([]);
 
+/**
+ * Una serie de VRAM y una de uso por cada tarjeta, en el orden en que las
+ * informa el backend (estable, por nombre). Son arreglos de series y no una
+ * sola porque puede haber más de una GPU, y cada gráfico dibuja la suya.
+ *
+ * Cuando cambia cuántas tarjetas hay —se enchufa una externa, se apaga la
+ * discreta— las series se rehacen desde cero: conservar las viejas pegaría la
+ * historia de una tarjeta a la de otra.
+ */
+const gpuVramSeries = ref<(number | null)[][]>([]);
+const gpuBusySeries = ref<(number | null)[][]>([]);
+
+/** Anota la muestra de cada GPU. `null` marca el hueco de un error. */
+function registrarGpus(gpus: Gpu[]) {
+	if (gpuVramSeries.value.length !== gpus.length) {
+		gpuVramSeries.value = gpus.map(() => []);
+		gpuBusySeries.value = gpus.map(() => []);
+	}
+	gpuVramSeries.value = gpuVramSeries.value.map((s, i) => agregar(s, gpuVram(gpus[i] as Gpu)));
+	gpuBusySeries.value = gpuBusySeries.value.map((s, i) => agregar(s, (gpus[i] as Gpu).uso));
+}
+
 useSondeo(
 	async () => {
 		try {
@@ -64,6 +94,7 @@ useSondeo(
 			swapSeries.value = agregar(swapSeries.value, d.swap);
 			downloadSeries.value = agregar(downloadSeries.value, d.bajada);
 			uploadSeries.value = agregar(uploadSeries.value, d.subida);
+			registrarGpus(d.gpus);
 			error.value = '';
 		} catch (e) {
 			error.value = String(e);
@@ -75,6 +106,10 @@ useSondeo(
 			swapSeries.value = agregar(swapSeries.value, null);
 			downloadSeries.value = agregar(downloadSeries.value, null);
 			uploadSeries.value = agregar(uploadSeries.value, null);
+			// El hueco también en las series de cada GPU, sin tocar cuántas hay:
+			// no se midió, no que desapareció la tarjeta.
+			gpuVramSeries.value = gpuVramSeries.value.map((s) => agregar(s, null));
+			gpuBusySeries.value = gpuBusySeries.value.map((s) => agregar(s, null));
 		}
 	},
 	() => props.interval,
@@ -195,6 +230,59 @@ useSondeo(
 							<template #empty>{{ t('recursos.historial.sinDatos') }}</template>
 						</UsageChart>
 						<p class="text-tx-muted text-xs">{{ t('recursos.redExplicada') }}</p>
+					</div>
+				</ConfigSection>
+
+				<!-- Una tarjeta por GPU legible. Sin ninguna no se dibuja nada: una
+				     máquina sin GPU que exponga su uso no muestra ceros falsos ni un
+				     error, muestra que no hay sección (decisión 2). El título lleva el
+				     nombre de la tarjeta sólo cuando hay más de una. -->
+				<ConfigSection
+					v-for="(g, i) in data.gpus"
+					:key="`${g.nombre}-${i}`"
+					:title="data.gpus.length > 1 ? interpolar(t('recursos.gpuTarjeta'), g.nombre) : t('recursos.gpu')"
+					icon="video-display"
+					icon-type="icon"
+					as="h2"
+				>
+					<template #aside>
+						<span class="font-mono text-lg text-tx-main">{{ porcentaje(g.uso) }}</span>
+					</template>
+					<div class="flex min-w-0 flex-col gap-2">
+						<ProgressBar
+							:value="g.uso ?? 0"
+							:label="t('recursos.gpu')"
+							:tone="tonoDeCarga(g.uso ?? 0)" />
+						<UsageChart
+							:series="gpuBusySeries[i] ?? []"
+							:ceiling="100"
+							:tone="tonoDeCarga(g.uso ?? 0)"
+							:label="`${t('recursos.gpu')} — ${t('recursos.historial.titulo')}`"
+						>
+							<template #empty>{{ t('recursos.historial.sinDatos') }}</template>
+						</UsageChart>
+						<!-- Algunas tarjetas informan la VRAM pero no su nivel de uso: se
+						     dice, en lugar de dibujar una GPU siempre ociosa. -->
+						<p v-if="g.uso === null" class="text-tx-muted text-xs">
+							{{ t('recursos.gpuSinUso') }}
+						</p>
+
+						<p class="mt-1 text-tx-muted text-xs">{{ t('recursos.vram') }}</p>
+						<ProgressBar
+							:value="gpuVram(g)"
+							:label="t('recursos.vram')"
+							:tone="tonoDeCarga(gpuVram(g))" />
+						<UsageChart
+							:series="gpuVramSeries[i] ?? []"
+							:ceiling="100"
+							:tone="tonoDeCarga(gpuVram(g))"
+							:label="`${t('recursos.vram')} — ${t('recursos.historial.titulo')}`"
+						>
+							<template #empty>{{ t('recursos.historial.sinDatos') }}</template>
+						</UsageChart>
+						<p class="text-tx-muted text-xs">
+							{{ interpolar(t('recursos.deTotal'), tamano(g.vram_usada), tamano(g.vram_total)) }}
+						</p>
 					</div>
 				</ConfigSection>
 			</div>
