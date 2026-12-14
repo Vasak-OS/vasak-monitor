@@ -2,7 +2,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useI18n } from '@vasakgroup/tauri-plugin-i18n';
 import { AlertMessage, ConfigSection, LoadingState, ProgressBar } from '@vasakgroup/vue-libvasak';
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import UsageChart from '@/components/UsageChart.vue';
 import { useSondeo } from '@/composables/useSondeo';
 import { caudal, porcentaje, tamano, tonoDeCarga } from '@/tools/formato';
@@ -33,6 +33,12 @@ interface Resources {
 	subida: number | null;
 	discos: Disk[];
 	gpus: Gpu[];
+}
+interface GpuProceso {
+	pid: number;
+	nombre: string;
+	vram: number;
+	uso: number | null;
 }
 
 const props = defineProps<{ interval: number; active: boolean }>();
@@ -74,6 +80,20 @@ const uploadSeries = ref<(number | null)[]>([]);
 const gpuVramSeries = ref<(number | null)[][]>([]);
 const gpuBusySeries = ref<(number | null)[][]>([]);
 
+/**
+ * Los procesos que compiten por la VRAM, al estilo «Flow». Es otra consulta
+ * —`competencia_gpu`— y no parte de `recursos`: recorre `/proc` leyendo fdinfo, y
+ * sólo tiene sentido pedirla cuando hay una GPU que mostrar.
+ */
+const gpuProcs = ref<GpuProceso[]>([]);
+
+/**
+ * La VRAM del que más ocupa, para dibujar cada barra relativa al líder: es una
+ * competencia, así que lo que importa es cuánto se lleva cada uno respecto del
+ * que más, no respecto del total de la tarjeta.
+ */
+const gpuProcMax = computed(() => Math.max(1, ...gpuProcs.value.map((p) => p.vram)));
+
 /** Anota la muestra de cada GPU. `null` marca el hueco de un error. */
 function registrarGpus(gpus: Gpu[]) {
 	if (gpuVramSeries.value.length !== gpus.length) {
@@ -95,6 +115,9 @@ useSondeo(
 			downloadSeries.value = agregar(downloadSeries.value, d.bajada);
 			uploadSeries.value = agregar(uploadSeries.value, d.subida);
 			registrarGpus(d.gpus);
+			// La competencia por VRAM es una consulta aparte y sólo cuando hay GPU:
+			// sin tarjeta que mostrar, recorrer `/proc` no aportaría nada.
+			gpuProcs.value = d.gpus.length ? await invoke<GpuProceso[]>('competencia_gpu') : [];
 			error.value = '';
 		} catch (e) {
 			error.value = String(e);
@@ -286,6 +309,34 @@ useSondeo(
 					</div>
 				</ConfigSection>
 			</div>
+
+			<!-- Competencia por la VRAM, al estilo «Flow»: qué programas se la están
+			     llevando. Sólo si hay GPU y algún proceso que mostrar; cada barra va
+			     relativa al que más ocupa. Sin privilegios sólo salen los procesos
+			     propios, que en el escritorio son casi todos (se aclara abajo). -->
+			<ConfigSection
+				v-if="data.gpus.length && gpuProcs.length"
+				:title="t('recursos.gpuCompetencia')"
+				icon="view-list"
+				icon-type="icon"
+				as="h2"
+			>
+				<div class="flex min-w-0 flex-col gap-3">
+					<div v-for="p in gpuProcs" :key="p.pid" class="flex flex-col gap-1">
+						<div class="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
+							<span class="min-w-0 truncate text-tx-main">{{ p.nombre }}</span>
+							<span class="shrink-0 font-mono text-tx-muted text-xs">
+								{{ tamano(p.vram) }}<template v-if="p.uso !== null"> · {{ porcentaje(p.uso) }}</template>
+							</span>
+						</div>
+						<ProgressBar
+							:value="(p.vram / gpuProcMax) * 100"
+							:label="p.nombre"
+							:tone="tonoDeCarga((p.vram / gpuProcMax) * 100)" />
+					</div>
+					<p class="text-tx-muted text-xs">{{ t('recursos.gpuCompetenciaExplicada') }}</p>
+				</div>
+			</ConfigSection>
 
 			<ConfigSection :title="t('recursos.discos')" icon="drive-multidisk" icon-type="icon" as="h2">
 				<div class="flex min-w-0 flex-col gap-3">

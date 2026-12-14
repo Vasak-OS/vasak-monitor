@@ -39,6 +39,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::webkit::tune_webview,
             comandos::recursos,
+            comandos::competencia_gpu,
             comandos::aplicaciones,
             comandos::cerrar,
             comandos::lista_de_servicios,

@@ -52,6 +52,8 @@ recursos:
   vram: Memoria de video
   gpuTarjeta: "Gráficos: {0}"
   gpuSinUso: "Esta tarjeta no informa cuánto está trabajando, sólo su memoria."
+  gpuCompetencia: Competencia por la memoria de video
+  gpuCompetenciaExplicada: "Los programas que más VRAM ocupan. Sin privilegios sólo se ven los propios, que en el escritorio son casi todos."
   nucleos: "{0} núcleos"
   deTotal: "{0} de {1}"
   cacheExplicada: "{0} son caché de disco: el sistema la devuelve sola cuando alguien la necesita, así que no es consumo."

@@ -79,6 +79,7 @@ const RESOURCES = {
 	bajada: 0,
 	subida: 0,
 	discos: [{ punto: '/', tipo: 'ext4', total: 100, usado: 95 }],
+	gpus: [],
 };
 
 async function mountResources(data: unknown = RESOURCES) {

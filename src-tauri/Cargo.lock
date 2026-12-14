@@ -4314,7 +4314,7 @@ dependencies = [
 
 [[package]]
 name = "vasak-monitor"
-version = "0.10.10"
+version = "0.10.11"
 dependencies = [
  "gtk",
  "libc",
