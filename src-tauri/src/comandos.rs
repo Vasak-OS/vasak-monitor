@@ -32,6 +32,16 @@ fn jiffies_previos() -> &'static Mutex<std::collections::HashMap<u32, u64>> {
     J.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Para el uso de GPU por proceso: el tiempo de motor de cada cliente DRM en la
+/// muestra anterior, y cuándo se tomó, para informar el uso como diferencia
+/// igual que la CPU.
+#[allow(clippy::type_complexity)]
+fn gpu_previo() -> &'static Mutex<(std::collections::HashMap<u64, u64>, Option<Instant>)> {
+    static G: OnceLock<Mutex<(std::collections::HashMap<u64, u64>, Option<Instant>)>> =
+        OnceLock::new();
+    G.get_or_init(|| Mutex::new((std::collections::HashMap::new(), None)))
+}
+
 fn leer(ruta: &str) -> String {
     std::fs::read_to_string(ruta).unwrap_or_default()
 }
@@ -132,6 +142,106 @@ fn gpus_en(raiz: &std::path::Path) -> Vec<Gpu> {
     // muestras, que haría saltar las series de cada gráfico.
     lista.sort_by(|a, b| a.nombre.cmp(&b.nombre));
     lista
+}
+
+// ── Competencia por la VRAM (uso de GPU por proceso) ───────────────────────
+
+#[derive(serde::Serialize)]
+pub struct GpuProceso {
+    pub pid: u32,
+    pub nombre: String,
+    pub vram: u64,
+    /// `None` hasta tener dos muestras del proceso: el uso es una diferencia.
+    pub uso: Option<f32>,
+}
+
+/// Los procesos que compiten por la VRAM, de mayor a menor, al estilo «Flow».
+///
+/// Lee los `fdinfo` de DRM de `/proc`. Sin privilegios sólo se ven los procesos
+/// propios —el caso normal en el escritorio de una persona—; los ajenos no se
+/// leen y no aparecen, que es degradar y no romper (decisión 2). Devuelve a lo
+/// sumo los primeros, que son los que importan en una competencia por memoria.
+#[tauri::command]
+pub fn competencia_gpu() -> Vec<GpuProceso> {
+    let muestras = clientes_drm(std::path::Path::new("/proc"));
+    let ahora = Instant::now();
+
+    let procesos = {
+        let mut guardia = gpu_previo().lock().unwrap_or_else(|e| e.into_inner());
+        let transcurrido = guardia
+            .1
+            .map(|m| ahora.saturating_duration_since(m).as_nanos() as u64)
+            .unwrap_or(0);
+        let (procesos, nuevo) = gpu::agregar_procesos(muestras, &guardia.0, transcurrido);
+        *guardia = (nuevo, Some(ahora));
+        procesos
+    };
+
+    procesos
+        .into_iter()
+        // La competencia es por VRAM: un proceso que abrió la GPU pero no tiene
+        // memoria residente no compite por nada y sólo alargaría la lista.
+        .filter(|p| p.vram > 0)
+        .take(12)
+        .map(|p| GpuProceso {
+            pid: p.pid,
+            nombre: p.nombre,
+            vram: p.vram,
+            uso: p.uso,
+        })
+        .collect()
+}
+
+/// Recorre `/proc` y junta los clientes DRM de cada proceso: un elemento por fd
+/// de DRM legible, con el pid y el nombre del proceso.
+///
+/// Lo que no se puede leer se saltea sin ruido: un proceso que muere a mitad de
+/// la lectura, un `fdinfo` de otro usuario sin permiso. La raíz entra por
+/// parámetro —en el sistema, `/proc`— para poder probar el recorrido sobre un
+/// árbol de mentira.
+fn clientes_drm(proc: &std::path::Path) -> Vec<(u32, String, gpu::ClienteDrm)> {
+    let Ok(entradas) = std::fs::read_dir(proc) else {
+        return Vec::new();
+    };
+
+    let mut salida = Vec::new();
+    for entrada in entradas.flatten() {
+        let Ok(pid) = entrada.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let dir = entrada.path();
+        let Ok(fds) = std::fs::read_dir(dir.join("fdinfo")) else {
+            continue;
+        };
+        let mut clientes = Vec::new();
+        for fd in fds.flatten() {
+            let Ok(texto) = std::fs::read_to_string(fd.path()) else {
+                continue;
+            };
+            if let Some(c) = gpu::cliente_de_fdinfo(&texto) {
+                clientes.push(c);
+            }
+        }
+        if clientes.is_empty() {
+            continue;
+        }
+        let nombre = nombre_de_proceso(&dir);
+        for c in clientes {
+            salida.push((pid, nombre.clone(), c));
+        }
+    }
+    salida
+}
+
+/// El nombre de un proceso: la primera palabra de su `cmdline`, o el `comm` si no
+/// la hay. El mismo criterio que la lista de aplicaciones, para que un mismo
+/// programa se llame igual en las dos vistas.
+fn nombre_de_proceso(dir: &std::path::Path) -> String {
+    let cmdline = std::fs::read(dir.join("cmdline")).unwrap_or_default();
+    if let Some(nombre) = procesos::nombre_de_cmdline(&cmdline) {
+        return nombre;
+    }
+    leer_path(&dir.join("comm")).trim().to_string()
 }
 
 /// El espacio de un sistema de archivos, con `statvfs`.
@@ -1146,5 +1256,142 @@ mod tests_gpus {
         );
         assert_eq!(gpus_en(&r)[0].uso, None);
         let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod tests_clientes_drm {
+    use super::*;
+
+    fn raiz(nombre: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vsk-drm-{nombre}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("crear");
+        dir
+    }
+
+    fn fdinfo_drm(id: u64) -> String {
+        format!("pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t{id}\ndrm-resident-vram:\t4 KiB\n")
+    }
+
+    /// Un proceso de mentira con sus fds: `(número de fd, texto de fdinfo)`.
+    fn proceso(
+        raiz: &std::path::Path,
+        pid: u32,
+        fds: &[(u32, String)],
+        cmdline: Option<&[u8]>,
+        comm: Option<&str>,
+    ) {
+        let dir = raiz.join(pid.to_string());
+        std::fs::create_dir_all(dir.join("fdinfo")).expect("crear fdinfo");
+        for (fd, texto) in fds {
+            std::fs::write(dir.join("fdinfo").join(fd.to_string()), texto).expect("escribir fd");
+        }
+        if let Some(c) = cmdline {
+            std::fs::write(dir.join("cmdline"), c).expect("escribir cmdline");
+        }
+        if let Some(c) = comm {
+            std::fs::write(dir.join("comm"), c).expect("escribir comm");
+        }
+    }
+
+    #[test]
+    fn junta_los_fds_de_drm_con_su_pid_y_nombre() {
+        let r = raiz("junta");
+        proceso(
+            &r,
+            100,
+            &[(3, fdinfo_drm(7))],
+            Some(b"/usr/bin/juego\0--flag\0"),
+            Some("juego-comm\n"),
+        );
+        let v = clientes_drm(&r);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].0, 100);
+        assert_eq!(v[0].1, "juego");
+        assert_eq!(v[0].2.client_id, Some(7));
+        assert_eq!(v[0].2.vram, 4096);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn saltea_los_fds_que_no_son_de_drm() {
+        let r = raiz("nodrm");
+        proceso(
+            &r,
+            100,
+            &[(0, "pos:\t0\nflags:\t02\n".to_string()), (4, fdinfo_drm(1))],
+            Some(b"app\0"),
+            None,
+        );
+        proceso(
+            &r,
+            200,
+            &[(0, "pos:\t0\n".to_string())],
+            Some(b"otra\0"),
+            None,
+        );
+        let v = clientes_drm(&r);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].0, 100);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn un_pid_sin_fdinfo_no_rompe_el_recorrido() {
+        let r = raiz("sinfdinfo");
+        std::fs::create_dir_all(r.join("50")).expect("crear");
+        std::fs::create_dir_all(r.join("self")).expect("crear");
+        std::fs::write(r.join("version"), "Linux").expect("escribir");
+        proceso(&r, 100, &[(3, fdinfo_drm(1))], Some(b"app\0"), None);
+        let v = clientes_drm(&r);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].0, 100);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn sin_cmdline_el_nombre_sale_de_comm() {
+        let r = raiz("comm");
+        proceso(&r, 100, &[(3, fdinfo_drm(1))], None, Some("kworker-x\n"));
+        let v = clientes_drm(&r);
+        assert_eq!(v[0].1, "kworker-x");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn un_cmdline_vacio_cae_a_comm() {
+        let r = raiz("cmdvacio");
+        proceso(
+            &r,
+            100,
+            &[(3, fdinfo_drm(1))],
+            Some(b""),
+            Some("desdecomm\n"),
+        );
+        assert_eq!(clientes_drm(&r)[0].1, "desdecomm");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn varios_fds_del_mismo_proceso_dan_un_elemento_cada_uno() {
+        let r = raiz("varios");
+        proceso(
+            &r,
+            100,
+            &[(3, fdinfo_drm(1)), (4, fdinfo_drm(2))],
+            Some(b"app\0"),
+            None,
+        );
+        let mut ids: Vec<Option<u64>> = clientes_drm(&r).iter().map(|c| c.2.client_id).collect();
+        ids.sort();
+        assert_eq!(ids, vec![Some(1), Some(2)]);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn una_raiz_inexistente_da_lista_vacia() {
+        let r = raiz("noexiste").join("nada");
+        assert!(clientes_drm(&r).is_empty());
     }
 }

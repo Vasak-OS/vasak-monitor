@@ -42,6 +42,8 @@ recursos:
   vram: Video memory
   gpuTarjeta: "Graphics: {0}"
   gpuSinUso: "This card does not report how busy it is, only its memory."
+  gpuCompetencia: Video memory competition
+  gpuCompetenciaExplicada: "The programs using the most VRAM. Without privileges only your own show, which on the desktop is nearly all of them."
   nucleos: "{0} cores"
   deTotal: "{0} of {1}"
   cacheExplicada: "{0} is disk cache: the system gives it back on its own when something needs it, so it is not consumption."
