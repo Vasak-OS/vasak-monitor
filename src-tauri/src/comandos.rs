@@ -4,7 +4,7 @@
 //! números, no listas de miles de líneas para procesar en JavaScript. En un monitor
 //! eso importa el doble, porque es la aplicación que muestra el consumo.
 
-use crate::muestreo::{cpu, discos, memoria, procesos, red, ventanas};
+use crate::muestreo::{cpu, discos, gpu, memoria, procesos, red, ventanas};
 use crate::{limpieza, proyectos, registros, servicios};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -36,6 +36,10 @@ fn leer(ruta: &str) -> String {
     std::fs::read_to_string(ruta).unwrap_or_default()
 }
 
+fn leer_path(ruta: &std::path::Path) -> String {
+    std::fs::read_to_string(ruta).unwrap_or_default()
+}
+
 // ── Recursos ───────────────────────────────────────────────
 
 #[derive(serde::Serialize)]
@@ -44,6 +48,18 @@ pub struct Disco {
     pub tipo: String,
     pub total: u64,
     pub usado: u64,
+}
+
+#[derive(serde::Serialize)]
+pub struct Gpu {
+    /// El controlador —`amdgpu`, `i915`— o, si no se pudo leer, el nombre de la
+    /// tarjeta en `/sys/class/drm`. Es lo que distingue una tarjeta de otra.
+    pub nombre: String,
+    pub vram_usada: u64,
+    pub vram_total: u64,
+    /// `None` cuando la tarjeta no publica su nivel de uso: no es 0 %, es que no
+    /// se sabe, y la vista lo dice en lugar de dibujar una GPU siempre ociosa.
+    pub uso: Option<f32>,
 }
 
 #[derive(serde::Serialize)]
@@ -59,6 +75,63 @@ pub struct Recursos {
     pub bajada: Option<f64>,
     pub subida: Option<f64>,
     pub discos: Vec<Disco>,
+    /// Las tarjetas de video que exponen su uso. Vacío cuando no hay ninguna
+    /// legible, y entonces la vista no muestra la sección: «no disponible» en
+    /// lugar de ceros falsos.
+    pub gpus: Vec<Gpu>,
+}
+
+/// Las tarjetas de video que exponen su uso por sysfs.
+fn gpus() -> Vec<Gpu> {
+    gpus_en(std::path::Path::new("/sys/class/drm"))
+}
+
+/// La lógica de `gpus`, con la raíz inyectable para poder probarla.
+///
+/// Se recorre `raiz` —en el sistema, `/sys/class/drm`—, se queda con las
+/// tarjetas (`card0`, `card1`) y no con los conectores (`card1-DP-1`) ni los
+/// nodos de render (`renderD128`), y se lee la memoria de cada una. Una máquina
+/// sin GPU legible devuelve la lista vacía; no es un error, es el caso de «no
+/// disponible».
+fn gpus_en(raiz: &std::path::Path) -> Vec<Gpu> {
+    let Ok(entradas) = std::fs::read_dir(raiz) else {
+        return Vec::new();
+    };
+
+    let mut lista: Vec<Gpu> = Vec::new();
+    for entrada in entradas.flatten() {
+        let nombre = entrada.file_name().to_string_lossy().into_owned();
+        if !gpu::es_tarjeta(&nombre) {
+            continue;
+        }
+        let dir = entrada.path().join("device");
+        let Some(t) = gpu::tarjeta_de(
+            &leer_path(&dir.join("mem_info_vram_total")),
+            &leer_path(&dir.join("mem_info_vram_used")),
+            &leer_path(&dir.join("gpu_busy_percent")),
+            &leer_path(&dir.join("uevent")),
+        ) else {
+            continue;
+        };
+        lista.push(Gpu {
+            nombre: if t.driver.is_empty() {
+                nombre
+            } else {
+                // El controlador y la tarjeta: dos GPU del mismo controlador
+                // —dos «amdgpu»— quedan con nombres distintos, que si no la vista
+                // titularía las dos igual y no se sabría cuál es cuál.
+                format!("{} ({nombre})", t.driver)
+            },
+            vram_usada: t.vram_usada,
+            vram_total: t.vram_total,
+            uso: t.uso,
+        });
+    }
+
+    // Orden estable por nombre: así la vista no reordena las tarjetas entre
+    // muestras, que haría saltar las series de cada gráfico.
+    lista.sort_by(|a, b| a.nombre.cmp(&b.nombre));
+    lista
 }
 
 /// El espacio de un sistema de archivos, con `statvfs`.
@@ -128,6 +201,7 @@ pub fn recursos() -> Recursos {
         bajada: caudal.map(|c| c.bajada),
         subida: caudal.map(|c| c.subida),
         discos,
+        gpus: gpus(),
     }
 }
 
@@ -252,7 +326,14 @@ pub fn lista_de_servicios() -> Vec<servicios::Servicio> {
 
     for (del_usuario, ambito) in [(true, "--user"), (false, "--system")] {
         let salida = std::process::Command::new("systemctl")
-            .args([ambito, "list-units", "--type=service", "--plain", "--no-legend", "--all"])
+            .args([
+                ambito,
+                "list-units",
+                "--type=service",
+                "--plain",
+                "--no-legend",
+                "--all",
+            ])
             .output();
         if let Ok(s) = salida {
             todos.extend(servicios::servicios_de(
@@ -339,7 +420,9 @@ pub fn recuperable() -> Vec<Recuperable> {
             du_de(&ruta)
         } else {
             match tarea {
-                limpieza::Tarea::CacheDePaquetes => du_de(std::path::Path::new("/var/cache/pacman/pkg")),
+                limpieza::Tarea::CacheDePaquetes => {
+                    du_de(std::path::Path::new("/var/cache/pacman/pkg"))
+                }
                 limpieza::Tarea::DiarioViejo => std::process::Command::new("journalctl")
                     .arg("--disk-usage")
                     .output()
@@ -395,7 +478,12 @@ pub fn limpiar(tarea: limpieza::Tarea) -> Result<(), String> {
                 "sh",
                 vec![
                     "-c".into(),
-                    format!("rm -rf -- {}/..?* {}/.[!.]* {}/*", ruta.display(), ruta.display(), ruta.display()),
+                    format!(
+                        "rm -rf -- {}/..?* {}/.[!.]* {}/*",
+                        ruta.display(),
+                        ruta.display(),
+                        ruta.display()
+                    ),
                 ],
             )
         }
@@ -458,7 +546,10 @@ pub fn limpiar(tarea: limpieza::Tarea) -> Result<(), String> {
 /// `registros::argumentos_de_campo`.
 fn origenes_presentes() -> Vec<String> {
     let mut texto = String::new();
-    for (ambito, unidad) in [("--user", "_SYSTEMD_USER_UNIT"), ("--system", "_SYSTEMD_UNIT")] {
+    for (ambito, unidad) in [
+        ("--user", "_SYSTEMD_USER_UNIT"),
+        ("--system", "_SYSTEMD_UNIT"),
+    ] {
         for campo in ["SYSLOG_IDENTIFIER", "_COMM", unidad] {
             if let Ok(s) = std::process::Command::new("journalctl")
                 .args(registros::argumentos_de_campo(ambito, campo))
@@ -516,7 +607,10 @@ pub fn registros_de_vasakos(
         // opciones.
         argumentos.extend(coincidencias.iter().map(|c| c.as_str()));
 
-        if let Ok(s) = std::process::Command::new("journalctl").args(&argumentos).output() {
+        if let Ok(s) = std::process::Command::new("journalctl")
+            .args(&argumentos)
+            .output()
+        {
             entradas.extend(registros::entradas_de(&String::from_utf8_lossy(&s.stdout)));
         }
     }
@@ -605,9 +699,9 @@ fn estado_en_git(ruta: &std::path::Path) -> (bool, bool) {
 
     match salida {
         Ok(s) => match s.status.code() {
-            Some(0) => (true, true),   // hay repo y la ignora
-            Some(1) => (true, false),  // hay repo y NO la ignora
-            _ => (false, false),       // 128: no hay repositorio
+            Some(0) => (true, true),  // hay repo y la ignora
+            Some(1) => (true, false), // hay repo y NO la ignora
+            _ => (false, false),      // 128: no hay repositorio
         },
         // Sin git instalado no se puede comprobar nada, así que se responde «no
         // hay repo»: las inequívocas siguen ofreciéndose y el resto no.
@@ -698,7 +792,12 @@ pub async fn medir_proyecto(ruta: String) -> Option<u64> {
 /// entera deja de servir —la lista aparece, todos los tamaños quedan en «…» y
 /// cada borrado responde «esa carpeta no está en el directorio del usuario»—.
 fn home_real() -> Option<std::path::PathBuf> {
-    std::env::var("HOME").ok()?.parse::<std::path::PathBuf>().ok()?.canonicalize().ok()
+    std::env::var("HOME")
+        .ok()?
+        .parse::<std::path::PathBuf>()
+        .ok()?
+        .canonicalize()
+        .ok()
 }
 
 fn validar_candidata(texto: &str) -> Result<std::path::PathBuf, String> {
@@ -820,7 +919,10 @@ mod tests_proyectos {
         // Y con un `..` que se escapa, que es el intento que un prefijo ingenuo
         // no atrapa: por eso la ruta se canonicaliza antes de comparar.
         let escape = format!("{home}/app/../../../../etc");
-        assert!(validar_bajo(&escape, &home).is_err(), "un .. se escapó del home");
+        assert!(
+            validar_bajo(&escape, &home).is_err(),
+            "un .. se escapó del home"
+        );
         let _ = std::fs::remove_dir_all(&raiz);
     }
 
@@ -895,5 +997,154 @@ mod tests_proyectos {
         let inventada = raiz.join("no/existe/node_modules");
         assert!(validar_bajo(&inventada.to_string_lossy(), &home).is_err());
         let _ = std::fs::remove_dir_all(&raiz);
+    }
+}
+
+#[cfg(test)]
+mod tests_gpus {
+    use super::*;
+
+    /// Una raíz de mentira con nombre único por prueba y por proceso: las
+    /// pruebas corren en paralelo y no deben pisarse el árbol.
+    fn raiz(nombre: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vsk-gpu-{nombre}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("crear");
+        dir
+    }
+
+    /// Una tarjeta con los archivos que se pasen; `None` es un archivo ausente.
+    fn tarjeta(
+        raiz: &std::path::Path,
+        nombre: &str,
+        total: Option<&str>,
+        usada: Option<&str>,
+        busy: Option<&str>,
+        uevent: Option<&str>,
+    ) {
+        let dev = raiz.join(nombre).join("device");
+        std::fs::create_dir_all(&dev).expect("crear device");
+        for (archivo, valor) in [
+            ("mem_info_vram_total", total),
+            ("mem_info_vram_used", usada),
+            ("gpu_busy_percent", busy),
+            ("uevent", uevent),
+        ] {
+            if let Some(v) = valor {
+                std::fs::write(dev.join(archivo), v).expect("escribir");
+            }
+        }
+    }
+
+    fn amd(raiz: &std::path::Path, nombre: &str) {
+        tarjeta(
+            raiz,
+            nombre,
+            Some("2147483648\n"),
+            Some("1862414336\n"),
+            Some("13\n"),
+            Some("DRIVER=amdgpu\n"),
+        );
+    }
+
+    #[test]
+    fn una_tarjeta_amdgpu_se_lee_de_sysfs() {
+        let r = raiz("una");
+        amd(&r, "card0");
+        let gpus = gpus_en(&r);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].nombre, "amdgpu (card0)");
+        assert_eq!(gpus[0].vram_total, 2_147_483_648);
+        assert_eq!(gpus[0].vram_usada, 1_862_414_336);
+        assert_eq!(gpus[0].uso, Some(13.0));
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn los_conectores_y_el_nodo_de_render_no_son_tarjetas() {
+        let r = raiz("conectores");
+        amd(&r, "card0");
+        amd(&r, "card0-DP-1");
+        amd(&r, "renderD128");
+        std::fs::create_dir_all(r.join("card1-HDMI-A-1")).expect("crear");
+        let gpus = gpus_en(&r);
+        assert_eq!(gpus.len(), 1);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn las_tarjetas_salen_ordenadas_por_nombre() {
+        let r = raiz("orden");
+        // card0 sin driver se llama «card0»; card1 es «amdgpu (card1)». Por
+        // nombre, «amdgpu (card1)» va antes, aunque sea la segunda tarjeta.
+        tarjeta(&r, "card0", Some("1000"), Some("10"), None, Some("PCI=1\n"));
+        amd(&r, "card1");
+        let nombres: Vec<String> = gpus_en(&r).into_iter().map(|g| g.nombre).collect();
+        assert_eq!(nombres, vec!["amdgpu (card1)", "card0"]);
+
+        // El orden de `read_dir` lo decide el sistema de archivos: con varias
+        // tarjetas de nombres desordenados, sólo el orden explícito lo fija.
+        let r2 = raiz("orden-varias");
+        for (i, driver) in ["zeta", "alfa", "mu", "beta", "omega", "delta"]
+            .iter()
+            .enumerate()
+        {
+            tarjeta(
+                &r2,
+                &format!("card{i}"),
+                Some("1000"),
+                Some("10"),
+                None,
+                Some(&format!("DRIVER={driver}\n")),
+            );
+        }
+        let nombres: Vec<String> = gpus_en(&r2).into_iter().map(|g| g.nombre).collect();
+        assert_eq!(
+            nombres,
+            vec![
+                "alfa (card1)",
+                "beta (card3)",
+                "delta (card5)",
+                "mu (card2)",
+                "omega (card4)",
+                "zeta (card0)"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&r2);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn una_raiz_inexistente_da_lista_vacia() {
+        let r = raiz("inexistente");
+        let _ = std::fs::remove_dir_all(&r);
+        assert!(gpus_en(&r).is_empty());
+    }
+
+    #[test]
+    fn una_tarjeta_sin_vram_no_esconde_a_las_demas() {
+        let r = raiz("sinvram");
+        tarjeta(&r, "card0", None, None, None, Some("DRIVER=i915\n"));
+        tarjeta(&r, "card2", Some("0"), Some("0"), None, Some("DRIVER=x\n"));
+        amd(&r, "card1");
+        let gpus = gpus_en(&r);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].nombre, "amdgpu (card1)");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn sin_gpu_busy_percent_el_uso_queda_desconocido() {
+        let r = raiz("sinbusy");
+        tarjeta(
+            &r,
+            "card0",
+            Some("1000"),
+            Some("10"),
+            None,
+            Some("DRIVER=a\n"),
+        );
+        assert_eq!(gpus_en(&r)[0].uso, None);
+        let _ = std::fs::remove_dir_all(&r);
     }
 }

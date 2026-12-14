@@ -48,6 +48,10 @@ recursos:
   swap: Swap
   red: Red
   discos: Discos
+  gpu: Gráficos
+  vram: Memoria de video
+  gpuTarjeta: "Gráficos: {0}"
+  gpuSinUso: "Esta tarjeta no informa cuánto está trabajando, sólo su memoria."
   nucleos: "{0} núcleos"
   deTotal: "{0} de {1}"
   cacheExplicada: "{0} son caché de disco: el sistema la devuelve sola cuando alguien la necesita, así que no es consumo."
