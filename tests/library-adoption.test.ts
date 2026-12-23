@@ -84,6 +84,8 @@ const RESOURCES = {
 
 async function mountResources(data: unknown = RESOURCES) {
 	responderInvoke('recursos', data);
+	// La vista siempre pide la competencia por VRAM; sin procesos, no hay sección.
+	responderInvoke('competencia_gpu', []);
 	const wrapper = track(mount(ResourcesView, { props: { interval: 100000, active: true } }));
 	// `useSondeo` mide desde `onMounted` y la medición es asíncrona.
 	await new Promise((done) => setTimeout(done, 0));

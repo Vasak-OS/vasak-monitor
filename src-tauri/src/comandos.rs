@@ -277,20 +277,60 @@ fn procesos_nvidia_desde(
     resolver_nvidia(&csv, proc)
 }
 
+/// Cuánto se espera a `nvidia-smi` antes de darlo por colgado. `competencia_gpu`
+/// corre en cada muestra y el frontend la espera antes de agendar la siguiente
+/// (`useSondeo`), así que un `nvidia-smi` trabado —un controlador en mal estado—
+/// congelaría el sondeo entero. Dos segundos es de sobra para listar procesos.
+const LIMITE_NVIDIA_SMI: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Corre `nvidia-smi` y devuelve su salida, o `None` si el programa no está, no
-/// tiene permiso o falla: nada que fusionar, y la vista sigue con el camino DRM.
+/// tiene permiso, falla o se cuelga: nada que fusionar, y la vista sigue con el
+/// camino DRM. Lanza el proceso y delega la espera acotada en [`salida_con_limite`].
 fn salida_nvidia_smi() -> Option<String> {
-    let salida = std::process::Command::new("nvidia-smi")
+    let hijo = std::process::Command::new("nvidia-smi")
         .args([
             "--query-compute-apps=pid,used_memory",
             "--format=csv,noheader,nounits",
         ])
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .ok()?;
-    salida
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&salida.stdout).into_owned())
+    salida_con_limite(hijo, LIMITE_NVIDIA_SMI)
+}
+
+/// Espera a que un subproceso termine, con un tope de tiempo: si se pasa, lo mata
+/// y lo cosecha y devuelve `None`, para que un programa colgado no deje esperando
+/// a quien llama. Devuelve su `stdout` sólo si terminó bien.
+///
+/// Toma el hijo ya lanzado para poder probar el tope con subprocesos cualquiera
+/// (`sleep`, `printf`, `false`), sin depender de `nvidia-smi` ni de hardware. La
+/// salida de `nvidia-smi` es chica (unas líneas), muy por debajo del buffer de la
+/// tubería, así que leerla después de que el proceso terminó no se traba.
+fn salida_con_limite(mut hijo: std::process::Child, limite: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    let inicio = Instant::now();
+    loop {
+        match hijo.try_wait() {
+            Ok(Some(estado)) => {
+                if !estado.success() {
+                    return None;
+                }
+                let mut buffer = String::new();
+                hijo.stdout.take()?.read_to_string(&mut buffer).ok()?;
+                return Some(buffer);
+            }
+            Ok(None) => {
+                if inicio.elapsed() >= limite {
+                    let _ = hijo.kill();
+                    let _ = hijo.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Arma los procesos de NVIDIA a partir de la salida de `nvidia-smi`, resolviendo
@@ -1574,5 +1614,53 @@ mod tests_resolver_nvidia {
         let nombres: Vec<&str> = s.iter().map(|x| x.1.as_str()).collect();
         assert_eq!(nombres, vec!["uno", "dos"]);
         let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod tests_salida_con_limite {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn lanzar(programa: &str, arg: Option<&str>) -> std::process::Child {
+        let mut c = Command::new(programa);
+        if let Some(a) = arg {
+            c.arg(a);
+        }
+        c.stdout(Stdio::piped())
+            .spawn()
+            .expect("lanzar el subproceso")
+    }
+
+    #[test]
+    fn un_proceso_que_termina_a_tiempo_devuelve_su_salida() {
+        let r = salida_con_limite(lanzar("printf", Some("hola")), Duration::from_secs(5));
+        assert_eq!(r, Some("hola".to_string()));
+    }
+
+    #[test]
+    fn un_proceso_colgado_se_corta_al_llegar_al_limite_y_vuelve_rapido() {
+        let hijo = lanzar("sleep", Some("30"));
+        let pid = hijo.id();
+        let inicio = Instant::now();
+        let r = salida_con_limite(hijo, Duration::from_millis(100));
+        assert_eq!(r, None);
+        // Muerto y cosechado: ya no queda ni como zombie en /proc.
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "el proceso colgado quedó vivo o sin cosechar"
+        );
+        assert!(
+            inicio.elapsed() < Duration::from_secs(5),
+            "esperó al proceso en vez de cortarlo: {:?}",
+            inicio.elapsed()
+        );
+    }
+
+    #[test]
+    fn un_proceso_con_error_no_devuelve_salida() {
+        let r = salida_con_limite(lanzar("false", None), Duration::from_secs(5));
+        assert_eq!(r, None);
     }
 }

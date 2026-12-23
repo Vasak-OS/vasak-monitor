@@ -1,7 +1,7 @@
 /**
  * La competencia por la VRAM de la vista de Recursos: quién se está llevando la
- * memoria de video. Es una consulta aparte (`competencia_gpu`) y sólo se hace
- * cuando hay una GPU que mostrar.
+ * memoria de video. Es una consulta aparte (`competencia_gpu`) que se hace siempre:
+ * una NVIDIA propietaria no aparece en `gpus` pero sí tiene procesos.
  */
 import { afterEach, beforeAll, describe, expect, test } from 'bun:test';
 import { mount, type VueWrapper } from '@vue/test-utils';
@@ -62,9 +62,19 @@ describe('la competencia por la VRAM', () => {
 		expect(invocaciones).toContain('competencia_gpu');
 	});
 
-	test('sin GPU no se pide la competencia ni se dibuja la sección', async () => {
+	test('sin GPU en la lista pero con procesos de VRAM, la sección se dibuja igual', async () => {
+		// Una NVIDIA con el controlador propietario no publica su VRAM total por
+		// sysfs: `gpus` viene vacío y aun así hay procesos compitiendo.
 		const wrapper = await montar({ ...RECURSOS, gpus: [] }, PROCESOS);
-		expect(invocaciones).not.toContain('competencia_gpu');
+		expect(invocaciones).toContain('competencia_gpu');
+		const texto = wrapper.text();
+		expect(texto).toContain('recursos.gpuCompetencia');
+		expect(texto).toContain('juego');
+	});
+
+	test('sin GPU y sin procesos no hay sección', async () => {
+		const wrapper = await montar({ ...RECURSOS, gpus: [] }, []);
+		expect(invocaciones).toContain('competencia_gpu');
 		expect(wrapper.text()).not.toContain('recursos.gpuCompetencia');
 	});
 
