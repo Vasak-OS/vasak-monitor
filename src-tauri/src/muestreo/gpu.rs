@@ -263,12 +263,114 @@ pub fn agregar_procesos(
         })
         .collect();
 
-    // De mayor a menor VRAM: la competencia es por memoria, y ese es el orden en
-    // que se busca quién se la está llevando. El pid desempata para que el orden
-    // sea estable entre muestras con VRAM igual.
-    procesos.sort_by(|a, b| b.vram.cmp(&a.vram).then(a.pid.cmp(&b.pid)));
+    procesos.sort_by(orden_competencia);
 
     (procesos, ahora)
+}
+
+/// El orden de la competencia por VRAM: de mayor a menor memoria —es lo que se
+/// busca, quién se la está llevando— con el pid de desempate para que el orden
+/// sea estable entre muestras con VRAM igual y no dependa del azar del recorrido.
+fn orden_competencia(a: &ProcesoGpu, b: &ProcesoGpu) -> std::cmp::Ordering {
+    b.vram.cmp(&a.vram).then(a.pid.cmp(&b.pid))
+}
+
+// ── NVIDIA (competencia por VRAM con el controlador propietario) ────────────
+//
+// El controlador propietario de NVIDIA no publica la VRAM por proceso en los
+// `fdinfo` de DRM como lo hacen amdgpu e Intel, así que el camino de arriba no la
+// ve. La mide con su propia herramienta: `nvidia-smi
+// --query-compute-apps=pid,used_memory --format=csv`, una fila por proceso que
+// ocupa memoria de la GPU. Acá va sólo el parseo de esa salida y la fusión con
+// los procesos del camino DRM; detectar si hay NVIDIA y llamar al programa queda
+// en `comandos.rs`, para que esto sea lógica pura y se pruebe con fixtures, sin
+// hardware NVIDIA.
+
+/// Un proceso que ocupa VRAM según `nvidia-smi`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcesoNvidia {
+    pub pid: u32,
+    pub vram: u64,
+}
+
+/// El valor de memoria de una fila de `nvidia-smi`, llevado a bytes.
+///
+/// Con `--format=csv,nounits` viene un número pelado en MiB (`420`); con el
+/// formato por omisión, con la unidad (`420 MiB`). Se toleran las dos: sin unidad
+/// se asume MiB, que es lo que informa `nvidia-smi`. `[N/A]` —la memoria que el
+/// controlador no pudo medir— no es un número y devuelve `None`.
+fn mem_nvidia_a_bytes(valor: &str) -> Option<u64> {
+    let mut campos = valor.split_whitespace();
+    let numero: u64 = campos.next()?.parse().ok()?;
+    let factor = match campos.next() {
+        Some("KiB") => 1024,
+        Some("GiB") => 1024 * 1024 * 1024,
+        // Sin unidad (`nounits`) o `MiB`: nvidia-smi informa la memoria en MiB.
+        _ => 1024 * 1024,
+    };
+    Some(numero.saturating_mul(factor))
+}
+
+/// Parsea la salida CSV de `nvidia-smi --query-compute-apps=pid,used_memory`.
+///
+/// Una fila por proceso: `<pid>, <memoria>`. Una cabecera (`pid, ...`) o una fila
+/// sin un pid numérico no es un proceso y se saltea —así el parseo tolera el
+/// formato con y sin `noheader`—. Una memoria ilegible (`[N/A]`) también se
+/// saltea: un proceso sin un número de VRAM no compite por nada y no entra
+/// (decisión 2: lo que no se puede medir no se muestra, no se inventa un cero).
+pub fn procesos_nvidia_de(csv: &str) -> Vec<ProcesoNvidia> {
+    csv.lines().filter_map(fila_nvidia).collect()
+}
+
+fn fila_nvidia(fila: &str) -> Option<ProcesoNvidia> {
+    let mut campos = fila.split(',');
+    let pid: u32 = campos.next()?.trim().parse().ok()?;
+    let vram = mem_nvidia_a_bytes(campos.next()?.trim())?;
+    Some(ProcesoNvidia { pid, vram })
+}
+
+/// Suma los procesos de NVIDIA a los que ya salieron del camino DRM.
+///
+/// NVIDIA se mide aparte porque su controlador propietario no publica la VRAM por
+/// proceso en los `fdinfo` de DRM. Un pid que ya venía por DRM —un equipo híbrido
+/// Intel+NVIDIA, donde el proceso abrió las dos tarjetas— suma la VRAM de ambas:
+/// es la memoria de video total que retiene. Un pid nuevo entra como proceso
+/// propio, sin uso (`nvidia-smi` no da el porcentaje por proceso por esta vía).
+/// Los que no ocupan memoria no entran. Reordena por VRAM, igual que
+/// [`agregar_procesos`], para que la lista quede consistente.
+///
+/// Es pura —toma la lista ya armada y los procesos de NVIDIA, con su nombre ya
+/// resuelto por quien llama— para probar la fusión con fixtures, sin hardware.
+pub fn fusionar_nvidia(
+    mut procesos: Vec<ProcesoGpu>,
+    nvidia: Vec<(u32, String, u64)>,
+) -> Vec<ProcesoGpu> {
+    let mut indice: HashMap<u32, usize> = procesos
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.pid, i))
+        .collect();
+
+    for (pid, nombre, vram) in nvidia {
+        if vram == 0 {
+            continue;
+        }
+        match indice.get(&pid) {
+            Some(&i) => procesos[i].vram = procesos[i].vram.saturating_add(vram),
+            None => {
+                indice.insert(pid, procesos.len());
+                procesos.push(ProcesoGpu {
+                    pid,
+                    nombre,
+                    vram,
+                    uso: None,
+                });
+            }
+        }
+    }
+
+    procesos.sort_by(orden_competencia);
+    procesos
 }
 
 #[cfg(test)]
@@ -656,5 +758,154 @@ drm-resident-vram: 100 KiB\n";
         ];
         let (_, ahora) = agregar_procesos(m, &previo, 1000);
         assert_eq!(ahora, HashMap::from([(1, 500), (2, 800)]));
+    }
+}
+
+#[cfg(test)]
+mod tests_nvidia {
+    use super::*;
+
+    const MIB: u64 = 1024 * 1024;
+
+    fn pg(pid: u32, nombre: &str, vram: u64, uso: Option<f32>) -> ProcesoGpu {
+        ProcesoGpu {
+            pid,
+            nombre: nombre.to_string(),
+            vram,
+            uso,
+        }
+    }
+
+    fn nv(pid: u32, nombre: &str, vram: u64) -> (u32, String, u64) {
+        (pid, nombre.to_string(), vram)
+    }
+
+    #[test]
+    fn varios_procesos_de_nvidia_se_leen_con_su_vram_en_bytes() {
+        let p = procesos_nvidia_de("1234, 420\n5678, 1024\n");
+        assert_eq!(
+            p,
+            vec![
+                ProcesoNvidia {
+                    pid: 1234,
+                    vram: 420 * MIB
+                },
+                ProcesoNvidia {
+                    pid: 5678,
+                    vram: 1024 * MIB
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sin_procesos_la_lista_es_vacia() {
+        assert!(procesos_nvidia_de("").is_empty());
+        assert!(procesos_nvidia_de("\n\n").is_empty());
+    }
+
+    #[test]
+    fn la_cabecera_se_saltea() {
+        let p = procesos_nvidia_de("pid, used_memory [MiB]\n42, 10\n");
+        assert_eq!(
+            p,
+            vec![ProcesoNvidia {
+                pid: 42,
+                vram: 10 * MIB
+            }]
+        );
+    }
+
+    #[test]
+    fn una_fila_malformada_se_saltea_sin_romper_las_demas() {
+        let p = procesos_nvidia_de("basura\n,\n77\nabc, 5\n42, 10\n");
+        assert_eq!(
+            p,
+            vec![ProcesoNvidia {
+                pid: 42,
+                vram: 10 * MIB
+            }]
+        );
+    }
+
+    #[test]
+    fn la_memoria_no_disponible_se_saltea() {
+        let p = procesos_nvidia_de("10, [N/A]\n11, 8\n");
+        assert_eq!(
+            p,
+            vec![ProcesoNvidia {
+                pid: 11,
+                vram: 8 * MIB
+            }]
+        );
+    }
+
+    #[test]
+    fn las_unidades_kib_mib_y_gib_se_llevan_a_bytes() {
+        let p = procesos_nvidia_de("1, 512 KiB\n2, 3 MiB\n3, 2 GiB\n4, 7\n");
+        let vram: Vec<u64> = p.iter().map(|x| x.vram).collect();
+        assert_eq!(vram, vec![512 * 1024, 3 * MIB, 2 * 1024 * MIB, 7 * MIB]);
+    }
+
+    #[test]
+    fn un_valor_enorme_satura_sin_desbordar() {
+        let p = procesos_nvidia_de(&format!("1, {}\n", u64::MAX));
+        assert_eq!(
+            p,
+            vec![ProcesoNvidia {
+                pid: 1,
+                vram: u64::MAX
+            }]
+        );
+    }
+
+    #[test]
+    fn un_pid_nuevo_de_nvidia_entra_sin_uso() {
+        let r = fusionar_nvidia(vec![], vec![nv(9, "juego", 500)]);
+        assert_eq!(r, vec![pg(9, "juego", 500, None)]);
+    }
+
+    #[test]
+    fn un_pid_que_ya_venia_por_drm_suma_la_vram_y_conserva_nombre_y_uso() {
+        let drm = vec![pg(9, "juego", 300, Some(12.5))];
+        let r = fusionar_nvidia(drm, vec![nv(9, "otro", 200)]);
+        assert_eq!(r, vec![pg(9, "juego", 500, Some(12.5))]);
+    }
+
+    #[test]
+    fn la_vram_cero_de_nvidia_se_ignora() {
+        let r = fusionar_nvidia(
+            vec![pg(1, "a", 10, None)],
+            vec![nv(2, "b", 0), nv(1, "a", 0)],
+        );
+        assert_eq!(r, vec![pg(1, "a", 10, None)]);
+    }
+
+    #[test]
+    fn dos_filas_del_mismo_pid_nuevo_se_suman_en_una_entrada() {
+        let r = fusionar_nvidia(vec![], vec![nv(5, "x", 100), nv(5, "x", 50)]);
+        assert_eq!(r, vec![pg(5, "x", 150, None)]);
+    }
+
+    #[test]
+    fn la_fusion_reordena_por_vram_con_el_pid_de_desempate() {
+        let drm = vec![pg(10, "a", 100, None), pg(20, "b", 900, None)];
+        let r = fusionar_nvidia(drm, vec![nv(30, "c", 900), nv(5, "d", 100), nv(10, "a", 1)]);
+        let pids: Vec<u32> = r.iter().map(|p| p.pid).collect();
+        // 900: pid 20 y 30 (desempate por pid); 101: pid 10; 100: pid 5.
+        assert_eq!(pids, vec![20, 30, 10, 5]);
+    }
+
+    #[test]
+    fn un_proceso_drm_sin_nvidia_queda_igual() {
+        let drm = vec![pg(1, "a", 10, Some(3.0))];
+        let r = fusionar_nvidia(drm.clone(), vec![]);
+        assert_eq!(r, drm);
+    }
+
+    #[test]
+    fn la_suma_de_vram_entre_drm_y_nvidia_satura() {
+        let r = fusionar_nvidia(vec![pg(1, "a", u64::MAX, None)], vec![nv(1, "a", 10)]);
+        assert_eq!(r[0].vram, u64::MAX);
     }
 }
