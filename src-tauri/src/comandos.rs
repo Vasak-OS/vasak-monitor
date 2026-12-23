@@ -177,6 +177,10 @@ pub fn competencia_gpu() -> Vec<GpuProceso> {
         procesos
     };
 
+    // Las NVIDIA con el controlador propietario no aparecen por los `fdinfo` de
+    // DRM; se le piden aparte a `nvidia-smi` y se fusionan por pid antes de rankear.
+    let procesos = gpu::fusionar_nvidia(procesos, procesos_nvidia());
+
     procesos
         .into_iter()
         // La competencia es por VRAM: un proceso que abrió la GPU pero no tiene
@@ -231,6 +235,118 @@ fn clientes_drm(proc: &std::path::Path) -> Vec<(u32, String, gpu::ClienteDrm)> {
         }
     }
     salida
+}
+
+/// Los procesos que NVIDIA informa que ocupan VRAM, con su nombre resuelto desde
+/// `/proc` igual que el resto de las vistas.
+///
+/// El controlador propietario de NVIDIA no publica la VRAM por proceso en los
+/// `fdinfo` de DRM, así que se la pide a `nvidia-smi`. Es opcional en tiempo de
+/// ejecución: si el módulo `nvidia` no está cargado —la mayoría de los equipos,
+/// AMD o Intel— no se intenta siquiera, y no se gasta un subproceso por muestra;
+/// si está cargado pero `nvidia-smi` no está instalado o falla, se devuelve vacío
+/// y la vista sigue con el camino DRM, sin romper (decisión 2). No es una
+/// dependencia dura: se detecta y se degrada.
+fn procesos_nvidia() -> Vec<(u32, String, u64)> {
+    procesos_nvidia_desde(
+        std::path::Path::new("/sys/module/nvidia"),
+        std::path::Path::new("/proc"),
+        salida_nvidia_smi,
+    )
+}
+
+/// La lógica de [`procesos_nvidia`], con las rutas del módulo y de `/proc`, y la
+/// fuente del CSV, inyectables para poder probarla sin hardware NVIDIA: con un
+/// `modulo` que no existe se verifica que el camino se apaga y devuelve vacío sin
+/// pedir el CSV (decisión 2), y con una `fuente` de mentira se prueba la fusión
+/// completa. En producción la `fuente` es [`salida_nvidia_smi`], que corre el
+/// programa de verdad.
+fn procesos_nvidia_desde(
+    modulo: &std::path::Path,
+    proc: &std::path::Path,
+    fuente: impl FnOnce() -> Option<String>,
+) -> Vec<(u32, String, u64)> {
+    // El módulo del controlador propietario no está cargado: la mayoría de los
+    // equipos (AMD/Intel). Así no se gasta un subproceso por muestra en ellos.
+    if !modulo.exists() {
+        return Vec::new();
+    }
+    let Some(csv) = fuente() else {
+        return Vec::new();
+    };
+    resolver_nvidia(&csv, proc)
+}
+
+/// Cuánto se espera a `nvidia-smi` antes de darlo por colgado. `competencia_gpu`
+/// corre en cada muestra y el frontend la espera antes de agendar la siguiente
+/// (`useSondeo`), así que un `nvidia-smi` trabado —un controlador en mal estado—
+/// congelaría el sondeo entero. Dos segundos es de sobra para listar procesos.
+const LIMITE_NVIDIA_SMI: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Corre `nvidia-smi` y devuelve su salida, o `None` si el programa no está, no
+/// tiene permiso, falla o se cuelga: nada que fusionar, y la vista sigue con el
+/// camino DRM. Lanza el proceso y delega la espera acotada en [`salida_con_limite`].
+fn salida_nvidia_smi() -> Option<String> {
+    let hijo = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-compute-apps=pid,used_memory",
+            "--format=csv,noheader,nounits",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    salida_con_limite(hijo, LIMITE_NVIDIA_SMI)
+}
+
+/// Espera a que un subproceso termine, con un tope de tiempo: si se pasa, lo mata
+/// y lo cosecha y devuelve `None`, para que un programa colgado no deje esperando
+/// a quien llama. Devuelve su `stdout` sólo si terminó bien.
+///
+/// Toma el hijo ya lanzado para poder probar el tope con subprocesos cualquiera
+/// (`sleep`, `printf`, `false`), sin depender de `nvidia-smi` ni de hardware. La
+/// salida de `nvidia-smi` es chica (unas líneas), muy por debajo del buffer de la
+/// tubería, así que leerla después de que el proceso terminó no se traba.
+fn salida_con_limite(mut hijo: std::process::Child, limite: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    let inicio = Instant::now();
+    loop {
+        match hijo.try_wait() {
+            Ok(Some(estado)) => {
+                if !estado.success() {
+                    return None;
+                }
+                let mut buffer = String::new();
+                hijo.stdout.take()?.read_to_string(&mut buffer).ok()?;
+                return Some(buffer);
+            }
+            Ok(None) => {
+                if inicio.elapsed() >= limite {
+                    let _ = hijo.kill();
+                    let _ = hijo.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Arma los procesos de NVIDIA a partir de la salida de `nvidia-smi`, resolviendo
+/// el nombre de cada pid desde `proc`.
+///
+/// Separada de la llamada al programa —y con la raíz de `/proc` inyectable— para
+/// probar el parseo y la resolución de nombres sobre un árbol de mentira, sin
+/// hardware NVIDIA. El parseo de la salida vive en [`gpu::procesos_nvidia_de`].
+fn resolver_nvidia(csv: &str, proc: &std::path::Path) -> Vec<(u32, String, u64)> {
+    gpu::procesos_nvidia_de(csv)
+        .into_iter()
+        .map(|p| {
+            let nombre = nombre_de_proceso(&proc.join(p.pid.to_string()));
+            (p.pid, nombre, p.vram)
+        })
+        .collect()
 }
 
 /// El nombre de un proceso: la primera palabra de su `cmdline`, o el `comm` si no
@@ -1393,5 +1509,158 @@ mod tests_clientes_drm {
     fn una_raiz_inexistente_da_lista_vacia() {
         let r = raiz("noexiste").join("nada");
         assert!(clientes_drm(&r).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests_resolver_nvidia {
+    use super::*;
+
+    fn raiz(nombre: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vsk-nvd-{nombre}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("crear");
+        dir
+    }
+
+    fn proceso(raiz: &std::path::Path, pid: u32, cmdline: Option<&[u8]>, comm: Option<&str>) {
+        let dir = raiz.join(pid.to_string());
+        std::fs::create_dir_all(&dir).expect("crear proceso");
+        if let Some(c) = cmdline {
+            std::fs::write(dir.join("cmdline"), c).expect("escribir cmdline");
+        }
+        if let Some(c) = comm {
+            std::fs::write(dir.join("comm"), c).expect("escribir comm");
+        }
+    }
+
+    #[test]
+    fn sin_el_modulo_nvidia_cargado_no_hay_procesos_y_no_se_toca_nvidia_smi() {
+        let modulo =
+            std::env::temp_dir().join(format!("vsk-nvd-sin-modulo-{}-{}", std::process::id(), "x"));
+        assert!(!modulo.exists());
+        let r = procesos_nvidia_desde(&modulo, std::path::Path::new("/proc"), || {
+            panic!("no debe pedir el CSV sin módulo")
+        });
+        assert!(r.is_empty());
+    }
+
+    #[test]
+    fn con_el_modulo_cargado_se_consulta_la_fuente_y_se_resuelven_los_procesos() {
+        let r = raiz("con-modulo-proc");
+        let modulo = raiz("con-modulo");
+        proceso(&r, 4242, None, Some("blender\n"));
+        let s = procesos_nvidia_desde(&modulo, &r, || Some("4242, 500\n".to_string()));
+        assert_eq!(s, vec![(4242, "blender".to_string(), 500 * 1024 * 1024)]);
+        let _ = std::fs::remove_dir_all(&r);
+        let _ = std::fs::remove_dir_all(&modulo);
+    }
+
+    #[test]
+    fn con_el_modulo_cargado_pero_sin_salida_de_nvidia_smi_no_hay_procesos() {
+        let modulo = raiz("con-modulo-sin-salida");
+        let s = procesos_nvidia_desde(&modulo, std::path::Path::new("/proc"), || None);
+        assert!(s.is_empty());
+        let _ = std::fs::remove_dir_all(&modulo);
+    }
+
+    #[test]
+    fn el_nombre_sale_del_cmdline_y_la_vram_y_el_pid_se_propagan() {
+        let r = raiz("cmdline");
+        proceso(
+            &r,
+            100,
+            Some(b"/usr/bin/blender\0--background\0"),
+            Some("otro\n"),
+        );
+        let s = resolver_nvidia("100, 420\n", &r);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].0, 100);
+        assert!(s[0].1.contains("blender"), "nombre: {}", s[0].1);
+        assert_eq!(s[0].2, 420 * 1024 * 1024);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn sin_cmdline_el_nombre_cae_al_comm() {
+        let r = raiz("comm");
+        proceso(&r, 7, None, Some("ollama\n"));
+        let s = resolver_nvidia("7, 1\n", &r);
+        assert_eq!(s[0].1, "ollama");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn un_pid_sin_entrada_en_proc_queda_con_nombre_vacio_pero_no_se_pierde() {
+        let r = raiz("sinproc");
+        let s = resolver_nvidia("999, 5\n", &r);
+        assert_eq!(s, vec![(999, String::new(), 5 * 1024 * 1024)]);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn un_csv_vacio_da_lista_vacia() {
+        let r = raiz("vacio");
+        assert!(resolver_nvidia("", &r).is_empty());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn varios_procesos_se_resuelven_cada_uno_con_su_nombre() {
+        let r = raiz("varios");
+        proceso(&r, 1, None, Some("uno\n"));
+        proceso(&r, 2, None, Some("dos\n"));
+        let s = resolver_nvidia("pid, used_memory\n1, 10\n2, 20\n", &r);
+        let nombres: Vec<&str> = s.iter().map(|x| x.1.as_str()).collect();
+        assert_eq!(nombres, vec!["uno", "dos"]);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod tests_salida_con_limite {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    fn lanzar(programa: &str, arg: Option<&str>) -> std::process::Child {
+        let mut c = Command::new(programa);
+        if let Some(a) = arg {
+            c.arg(a);
+        }
+        c.stdout(Stdio::piped())
+            .spawn()
+            .expect("lanzar el subproceso")
+    }
+
+    #[test]
+    fn un_proceso_que_termina_a_tiempo_devuelve_su_salida() {
+        let r = salida_con_limite(lanzar("printf", Some("hola")), Duration::from_secs(5));
+        assert_eq!(r, Some("hola".to_string()));
+    }
+
+    #[test]
+    fn un_proceso_colgado_se_corta_al_llegar_al_limite_y_vuelve_rapido() {
+        let hijo = lanzar("sleep", Some("30"));
+        let pid = hijo.id();
+        let inicio = Instant::now();
+        let r = salida_con_limite(hijo, Duration::from_millis(100));
+        assert_eq!(r, None);
+        // Muerto y cosechado: ya no queda ni como zombie en /proc.
+        assert!(
+            !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "el proceso colgado quedó vivo o sin cosechar"
+        );
+        assert!(
+            inicio.elapsed() < Duration::from_secs(5),
+            "esperó al proceso en vez de cortarlo: {:?}",
+            inicio.elapsed()
+        );
+    }
+
+    #[test]
+    fn un_proceso_con_error_no_devuelve_salida() {
+        let r = salida_con_limite(lanzar("false", None), Duration::from_secs(5));
+        assert_eq!(r, None);
     }
 }

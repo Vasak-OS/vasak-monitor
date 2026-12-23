@@ -125,9 +125,12 @@ useSondeo(
 			downloadSeries.value = agregar(downloadSeries.value, d.bajada);
 			uploadSeries.value = agregar(uploadSeries.value, d.subida);
 			registrarGpus(d.gpus);
-			// La competencia por VRAM es una consulta aparte y sólo cuando hay GPU:
-			// sin tarjeta que mostrar, recorrer `/proc` no aportaría nada.
-			gpuProcs.value = d.gpus.length ? await invoke<GpuProceso[]>('competencia_gpu') : [];
+			// La competencia por VRAM es una consulta aparte. Se pide siempre, no
+			// sólo cuando hay una tarjeta en `d.gpus`: una NVIDIA con el controlador
+			// propietario no publica su VRAM total por sysfs —así que no aparece en
+			// `d.gpus`— pero sí tiene procesos que compiten por memoria. El backend
+			// se degrada solo a una lista vacía cuando no hay nada que mostrar.
+			gpuProcs.value = await invoke<GpuProceso[]>('competencia_gpu');
 			error.value = '';
 		} catch (e) {
 			error.value = String(e);
@@ -321,11 +324,13 @@ useSondeo(
 			</div>
 
 			<!-- Competencia por la VRAM, al estilo «Flow»: qué programas se la están
-			     llevando. Sólo si hay GPU y algún proceso que mostrar; cada barra va
-			     relativa al que más ocupa. Sin privilegios sólo salen los procesos
-			     propios, que en el escritorio son casi todos (se aclara abajo). -->
+			     llevando. Se muestra apenas hay algún proceso que mostrar —aunque no
+			     haya una tarjeta en `data.gpus`, como pasa con las NVIDIA del
+			     controlador propietario—; cada barra va relativa al que más ocupa.
+			     Sin privilegios sólo salen los procesos propios, que en el escritorio
+			     son casi todos (se aclara abajo). -->
 			<ConfigSection
-				v-if="data.gpus.length && gpuProcs.length"
+				v-if="gpuProcs.length"
 				:title="t('recursos.gpuCompetencia')"
 				icon="view-list"
 				icon-type="icon"
