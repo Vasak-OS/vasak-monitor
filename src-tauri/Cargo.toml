@@ -1,6 +1,6 @@
 [package]
 name = "vasak-monitor"
-version = "0.11.0"
+version = "0.12.0"
 description = "Monitor del sistema de VasakOS"
 authors = ["Vasak Group", "Joaquin (Pato) Decima"]
 edition = "2021"
@@ -46,6 +46,15 @@ tauri-plugin-config-manager = "2.13"
 tauri-plugin-i18n-vsk = "2.3.0"
 tauri-plugin-vsk-contextual-menu = "2"
 tauri-plugin-shell = "2"
+
+# Instancia única: la segunda invocación no levanta un backend nuevo, le pasa el
+# turno a la ventana ya abierta. Ver el callback en `lib.rs`.
+tauri-plugin-single-instance = "2"
+
+# Para pedirle al escritorio que traiga la ventana al frente por `PresentApp`: en
+# Wayland un cliente no puede traerse solo adelante. `single-instance` ya mete
+# zbus 5 en el árbol, así que se habla por esa misma versión.
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 # Para la ventana sin decoración: la barra propia necesita mover y redimensionar.
 gtk = "0.18"
